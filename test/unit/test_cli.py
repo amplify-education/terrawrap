@@ -2,18 +2,23 @@
 
 import os
 import subprocess
+import threading
 from logging import Logger
 from typing import List
 from unittest import TestCase
-from unittest.mock import ANY, call, patch
+from unittest.mock import ANY, Mock, call, patch
 
+from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import HTTPError
 
 from terrawrap.utils.cli import (
     IDLE_WAIT_SECONDS,
     MAX_RETRIES,
+    PLAN_POST_TIMEOUT_SECONDS,
+    PlanCounts,
     Status,
     _get_retriable_errors,
+    _parse_plan_summary,
     _post_audit_info,
     execute_command,
 )
@@ -394,3 +399,273 @@ class TestCli(TestCase):
             aws_region="us-west-2",
             aws_service="execute-api",
         )
+
+
+class TestParsePlanSummary(TestCase):
+    """Test recognising terraform's plan summary line"""
+
+    def test_summary_lines(self):
+        """Every wording terraform and OpenTofu print is recognised, with or without colour codes."""
+        lines = [
+            b"Plan: 1 to add, 2 to change, 3 to destroy.",
+            b"Plan: 1 to add, 2 to change, 3 to destroy.\n",
+            b"\x1b[1mPlan:\x1b[0m 1 to add, 2 to change, 3 to destroy.\n",
+            b"\x1b[0m\x1b[1mPlan:\x1b[0m \x1b[0m1 to add, 2 to change, 3 to destroy.\x1b[0m\n",
+            b"\x1b[1mPlan:\x1b[0m 4 to import, 1 to add, 2 to change, 3 to destroy.\n",
+            b"Plan: 1 to add, 2 to change, 3 to destroy, 5 to forget.\n",
+            b"Plan: 4 to import, 1 to add, 2 to change, 3 to destroy, 5 to forget.\n",
+            b"Plan: 1 to add, 2 to change, 3 to destroy. Actions: 6 to invoke.\n",
+        ]
+        for line in lines:
+            with self.subTest(line=line):
+                self.assertEqual(_parse_plan_summary(line), PlanCounts(1, 2, 3))
+
+    def test_lookalike_lines(self):
+        """Lines that only contain or resemble a plan summary are not matched."""
+        lines = [
+            b"",
+            b"\n",
+            b"Plan: do the thing\n",
+            b"  Plan: 1 to add, 2 to change, 3 to destroy.\n",
+            b'      + note = "Plan: 1 to add, 2 to change, 3 to destroy."\n',
+            b"null_resource.a (local-exec): Plan: 1 to add, 2 to change, 3 to destroy.\n",
+            b"Plan: 1 to add, 2 to change, 3 to destroy. And more\n",
+            b"Plan: 1 to add, 2 to change\n",
+            b"Plan: -1 to add, 2 to change, 3 to destroy.\n",
+            b"Plan: " + b"9" * 5000 + b" to add, 2 to change, 3 to destroy.\n",
+            b"Apply complete! Resources: 1 added, 2 changed, 3 destroyed.\n",
+        ]
+        for line in lines:
+            with self.subTest(line=line[:80]):
+                self.assertIsNone(_parse_plan_summary(line))
+
+
+# A generous join so that posts always finish before FINISH unless a test blocks them itself.
+@patch("terrawrap.utils.cli.PLAN_JOIN_TIMEOUT_SECONDS", 30)
+@patch("terrawrap.utils.cli.Jitter", Mock(return_value=Mock(backoff=Mock(return_value=3))))
+@patch("terrawrap.utils.cli.time.time", Mock(return_value=12345.6))
+@patch("terrawrap.utils.cli.get_git_root", Mock(return_value="/repo"))
+@patch("terrawrap.utils.cli.BotoAWSRequestsAuth")
+@patch("terrawrap.utils.cli._post_audit_info")
+@patch("terrawrap.utils.cli.requests.post")
+class TestPlanReporting(TestCase):
+    """Test posting a running apply's plan counts to the audit APIs"""
+
+    URL_A = "https://audit-a.example.com"
+    URL_B = "https://audit-b.example.com"
+    PLAN = b"\x1b[1mPlan:\x1b[0m 1 to add, 2 to change, 3 to destroy.\n"
+
+    def _run(self, *outputs, args=("terraform", "apply"), urls=(URL_A,), exit_code=0, running=0, **kwargs):
+        """Run execute_command against processes that write `outputs`, one per attempt. Each process
+        reports that it is still running for the first `running` polls.
+        Returns (exit_code, stdout, printed)."""
+        attempts = iter(outputs)
+
+        def fake_popen(_args, *_pargs, **popen_kwargs):
+            os.write(popen_kwargs["stdout"], next(attempts))
+            polls = iter([None] * running)
+            return Mock(poll=Mock(side_effect=lambda: next(polls, exit_code)))
+
+        with patch("subprocess.Popen", side_effect=fake_popen), patch("builtins.print") as mock_print:
+            code, stdout = execute_command(
+                list(args), audit_api_url=list(urls), cwd="/repo/config/aws/foo", **kwargs
+            )
+        return code, stdout, "".join(c.args[0] for c in mock_print.call_args_list)
+
+    @staticmethod
+    def _plan_call(url, added=1, changed=2, destroyed=3):
+        return call(
+            url=f"{url}/plan_info",
+            auth=ANY,
+            json={
+                "directory": "/config/aws/foo",
+                "start_time": 12345,
+                "added": added,
+                "changed": changed,
+                "destroyed": destroyed,
+            },
+            timeout=PLAN_POST_TIMEOUT_SECONDS,
+        )
+
+    def test_posts_plan_to_each_url(self, mock_post, _audit, mock_auth):
+        """An apply's plan is posted once to every URL, signed for that URL's host."""
+        output = b"Refreshing...\n" + self.PLAN + b"Creating...\n"
+
+        code, stdout, printed = self._run(output, urls=[self.URL_A, self.URL_B])
+
+        self.assertEqual(mock_post.call_args_list, [self._plan_call(self.URL_A), self._plan_call(self.URL_B)])
+        self.assertEqual(
+            mock_auth.call_args_list,
+            [
+                call(aws_host=host, aws_region="us-west-2", aws_service="execute-api")
+                for host in ("audit-a.example.com", "audit-b.example.com")
+            ],
+        )
+        self.assertEqual((code, "".join(stdout), printed), (0, output.decode(), output.decode()))
+
+    def test_posts_between_start_and_finish(self, mock_post, mock_audit, _auth):
+        """The plan is posted after START returns and before FINISH, for destroy as well as apply."""
+        events = []
+        mock_audit.side_effect = lambda **kwargs: events.append("finish" if kwargs.get("update") else "start")
+        mock_post.side_effect = lambda **_: events.append("plan") or Mock()
+
+        self._run(self.PLAN, args=("terraform", "destroy"))
+
+        self.assertEqual(events, ["start", "plan", "finish"])
+
+    def test_posts_while_command_is_running(self, mock_post, _audit, _auth):
+        """The plan is posted as soon as its line is complete, not when the command exits."""
+        posted = threading.Event()
+        mock_post.side_effect = lambda **_: posted.set() or Mock()
+        was_posted = []
+
+        def fake_popen(_args, *_pargs, **kwargs):
+            os.write(kwargs["stdout"], self.PLAN)
+
+            def wait(timeout):  # pylint: disable=unused-argument
+                was_posted.append(posted.wait(30))
+                process.poll.return_value = 0
+
+            process = Mock(poll=Mock(return_value=None), wait=Mock(side_effect=wait))
+            return process
+
+        with patch("subprocess.Popen", side_effect=fake_popen), patch("builtins.print"):
+            execute_command(["apply"], audit_api_url=self.URL_A, cwd="/repo/config/aws/foo")
+
+        self.assertEqual(was_posted, [True])
+
+    def test_plan_line_split_across_reads(self, mock_post, _audit, _auth):
+        """A plan line that arrives in pieces, with idle waits in between, is matched whole."""
+        pieces = [self.PLAN[:9], self.PLAN[9:30], self.PLAN[30:]]
+
+        def fake_popen(_args, *_pargs, **kwargs):
+            def wait(timeout):  # pylint: disable=unused-argument
+                os.write(kwargs["stdout"], pieces.pop(0))
+                if not pieces:
+                    process.poll.return_value = 0
+
+            process = Mock(poll=Mock(return_value=None), wait=Mock(side_effect=wait))
+            return process
+
+        with patch("subprocess.Popen", side_effect=fake_popen), patch("builtins.print"):
+            execute_command(["apply"], audit_api_url=self.URL_A, cwd="/repo/config/aws/foo")
+
+        self.assertEqual(mock_post.call_args_list, [self._plan_call(self.URL_A)])
+
+    def test_final_line_without_newline(self, mock_post, _audit, _auth):
+        """A plan line that ends the output without a newline is still matched."""
+        self._run(b"Refreshing...\n" + self.PLAN.rstrip(b"\n"))
+
+        self.assertEqual(mock_post.call_args_list, [self._plan_call(self.URL_A)])
+
+    def test_only_first_plan_in_an_attempt(self, mock_post, _audit, _auth):
+        """Later plan lines in the same attempt are ignored."""
+        self._run(self.PLAN + b"Plan: 7 to add, 8 to change, 9 to destroy.\n")
+
+        self.assertEqual(mock_post.call_args_list, [self._plan_call(self.URL_A)])
+
+    def test_posts_with_print_output_off(self, mock_post, _audit, _auth):
+        """The plan is posted when the output isn't printed, as in graph_apply."""
+        self._run(self.PLAN, print_output=False)
+
+        self.assertEqual(mock_post.call_args_list, [self._plan_call(self.URL_A)])
+
+    def test_retries_post_in_order(self, mock_post, _audit, _auth):
+        """Each attempt reports its own plan, from one thread, so the latest is posted last."""
+        threads = set()
+        mock_post.side_effect = lambda **_: threads.add(threading.current_thread()) or Mock()
+
+        self._run(
+            self.PLAN + b"Error: Throttling\n",
+            b"Plan: 4 to add, 5 to change, 6 to destroy.\nError: Throttling\n",
+            b"Plan: 7 to add, 8 to change, 9 to destroy.\nError: bad\n",
+            retry=True,
+            exit_code=1,
+        )
+
+        self.assertEqual(
+            mock_post.call_args_list,
+            [
+                self._plan_call(self.URL_A),
+                self._plan_call(self.URL_A, 4, 5, 6),
+                self._plan_call(self.URL_A, 7, 8, 9),
+            ],
+        )
+        self.assertEqual(len(threads), 1)
+        self.assertNotIn(threading.current_thread(), threads)
+
+    @patch("terrawrap.utils.cli._parse_plan_summary")
+    def test_unaudited_commands_not_watched(self, mock_parse, mock_post, _audit, _auth):
+        """Output isn't searched for other commands or without an audit URL."""
+        for args, urls in [
+            (("terraform", "plan"), [self.URL_A]),
+            (("terraform", "init"), [self.URL_A]),
+            (("terraform", "apply"), []),
+        ]:
+            with self.subTest(args=args, urls=urls):
+                self._run(self.PLAN, args=args, urls=urls)
+
+        mock_parse.assert_not_called()
+        mock_post.assert_not_called()
+
+    def test_no_plan_no_thread(self, mock_post, _audit, _auth):
+        """An apply that prints no plan summary posts nothing and starts no thread."""
+        with patch("terrawrap.utils.cli.threading.Thread") as mock_thread:
+            self._run(b"No changes. Your infrastructure matches the configuration.\n")
+
+        mock_thread.assert_not_called()
+        mock_post.assert_not_called()
+
+    def test_failures_are_swallowed(self, mock_post, mock_audit, _auth):
+        """Any failure for one URL is logged at debug only and the other URL is still tried."""
+        rejected = Mock(raise_for_status=Mock(side_effect=HTTPError("404")))
+        for failure in (rejected, RequestsConnectionError("refused"), ValueError("no credentials")):
+            with self.subTest(failure=failure):
+                mock_post.reset_mock()
+                mock_audit.reset_mock()
+                mock_post.side_effect = [failure, Mock()]
+
+                with self.assertLogs("terrawrap.utils.cli", "DEBUG") as logs:
+                    code, _, printed = self._run(self.PLAN, urls=[self.URL_A, self.URL_B], exit_code=2)
+
+                self.assertEqual(
+                    mock_post.call_args_list, [self._plan_call(self.URL_A), self._plan_call(self.URL_B)]
+                )
+                self.assertEqual((code, printed), (2, self.PLAN.decode()))
+                finishes = [c.kwargs for c in mock_audit.call_args_list if c.kwargs.get("update")]
+                self.assertEqual([f["exit_code"] for f in finishes], [2, 2])
+                failures = [r for r in logs.records if "plan counts" in r.getMessage()]
+                self.assertEqual([r.levelname for r in failures], ["DEBUG"])
+
+    def test_thread_start_failure(self, mock_post, mock_audit, _auth):
+        """Being unable to start a thread doesn't affect the command or FINISH."""
+        with patch("terrawrap.utils.cli.threading.Thread.start", side_effect=RuntimeError("no threads")):
+            code, _, printed = self._run(self.PLAN)
+
+        self.assertEqual((code, printed), (0, self.PLAN.decode()))
+        self.assertEqual(mock_audit.call_count, 2)
+        mock_post.assert_not_called()
+
+    def test_blocked_post_does_not_hold_up_apply(self, mock_post, mock_audit, _auth):
+        """While a post hangs, the rest of the output is relayed and FINISH is sent after the bounded
+        join. The post is only released by FINISH, so waiting for it anywhere would fail the test."""
+        finished = threading.Event()
+        released = threading.Event()
+        released_by_finish = []
+
+        def blocked_post(**_):
+            released_by_finish.append(finished.wait(30))
+            released.set()
+            return Mock()
+
+        mock_post.side_effect = blocked_post
+        mock_audit.side_effect = lambda **kwargs: finished.set() if kwargs.get("update") else None
+        output = self.PLAN + b"Creating...\n" * 100
+
+        # Patched here because the class-level patch is applied after a method-level one.
+        with patch("terrawrap.utils.cli.PLAN_JOIN_TIMEOUT_SECONDS", 0.01):
+            code, _, printed = self._run(output, running=10)
+
+        self.assertEqual((code, printed), (0, output.decode()))
+        self.assertTrue(released.wait(30))
+        self.assertEqual(released_by_finish, [True])
