@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## \[0.12.4\] - 2026-12-22
+
+### Fixed
+
+- Relaying a command's output no longer uses a full CPU core while the command is running but
+  printing nothing. The relay loop now waits up to 50 ms for the command to exit before checking
+  for output again; it does not wait while there is output to read.
+
 ## \[0.12.3\] - 2026-11-19
 
 ### Changed

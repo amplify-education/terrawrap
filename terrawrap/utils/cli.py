@@ -4,6 +4,7 @@ from __future__ import print_function
 
 import base64
 import codecs
+import contextlib
 import gzip
 import logging
 import os
@@ -47,6 +48,8 @@ RETRIABLE_ERRORS = [
 AUDIT_POST_PATH = "/audit_info"
 AUDIT_UPDATE_PATH = "/update_audit_info"
 OUTPUT_COMPRESSION_THRESHOLD = 5 * 1024 * 1024
+# Longest a running command's new output can go unnoticed while the relay loop is idle.
+IDLE_WAIT_SECONDS = 0.05
 
 
 class Status(str, Enum):
@@ -212,6 +215,12 @@ def _execute_command(
 
             if is_eof:
                 break
+
+            if raw_byte == b"":
+                # wait() checks for exit at short, growing intervals, so quick commands aren't held
+                # for the whole timeout as they would be by a sleep.
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=IDLE_WAIT_SECONDS)
 
         exit_code = process.poll()
 

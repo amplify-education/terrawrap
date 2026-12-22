@@ -1,13 +1,16 @@
 """Test git utilities"""
 
 import os
+import subprocess
 from logging import Logger
+from typing import List
 from unittest import TestCase
 from unittest.mock import ANY, call, patch
 
 from requests.exceptions import HTTPError
 
 from terrawrap.utils.cli import (
+    IDLE_WAIT_SECONDS,
     MAX_RETRIES,
     Status,
     _get_retriable_errors,
@@ -127,6 +130,63 @@ class TestCli(TestCase):
         self.assertEqual(exit_code, 0)
         self.assertEqual("".join(c.args[0] for c in mock_print.call_args_list), "0\n1\n2\n")
         self.assertEqual(stdout, ["0\n", "1\n", "2\n"])
+
+    def _run_quiet_process(self, *, idle_waits: int, final_output: bytes = b""):
+        """Run execute_command against a process that prints nothing until its
+        `idle_waits`-th wait(), during which it writes `final_output` and exits.
+        Returns (exit_code, stdout, printed_text)."""
+        stdout_fd = []
+        waits: List[float] = []
+
+        def fake_popen(_args, *_pargs, **kwargs):
+            stdout_fd.append(kwargs["stdout"])
+            return self.mock_process
+
+        def poll():
+            self.assertLess(self.mock_process.poll.call_count, 100, "relay loop is spinning")
+            return 0 if len(waits) == idle_waits else None
+
+        def wait(timeout):
+            waits.append(timeout)
+            if len(waits) < idle_waits:
+                raise subprocess.TimeoutExpired("echo", timeout)
+            os.write(stdout_fd[0], final_output)
+            return 0
+
+        self.mock_popen.side_effect = fake_popen
+        self.mock_process.poll.side_effect = poll
+        self.mock_process.wait.side_effect = wait
+
+        with patch("builtins.print") as mock_print:
+            exit_code, stdout = execute_command(["echo"])
+
+        return exit_code, stdout, "".join(c.args[0] for c in mock_print.call_args_list)
+
+    def test_execute_command_waits_between_reads_of_a_quiet_process(self):
+        """A running process that prints nothing is polled once per wait, not in a busy loop."""
+        exit_code, stdout, _ = self._run_quiet_process(idle_waits=3)
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(stdout, [])
+        self.assertEqual(self.mock_process.wait.call_args_list, [call(timeout=IDLE_WAIT_SECONDS)] * 3)
+        # One poll per wait, one that observes the exit, and one for the exit code.
+        self.assertEqual(self.mock_process.poll.call_count, 5)
+
+    def test_execute_command_reads_output_flushed_during_the_idle_wait(self):
+        """Output written just before the process exits during a wait is still relayed in full."""
+        exit_code, stdout, printed = self._run_quiet_process(idle_waits=2, final_output=b"0\n1\n2\n")
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(printed, "0\n1\n2\n")
+        self.assertEqual(stdout, ["0\n", "1\n", "2\n"])
+
+    def test_execute_command_does_not_wait_while_output_is_available(self):
+        """Relaying a backlog from a running process never waits, so throughput is unaffected."""
+        payload = b"0\n1\n2\n"
+
+        self._run_with_stdout_bytes(payload, poll_results=(None,) * len(payload) + (0,))
+
+        self.mock_process.wait.assert_not_called()
 
     def test_execute_command_replaces_truncated_multibyte_sequence_at_eof(self):
         """A multi-byte sequence truncated by process exit (e.g. output cut off
