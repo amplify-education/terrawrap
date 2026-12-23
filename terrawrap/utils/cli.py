@@ -4,14 +4,18 @@ from __future__ import print_function
 
 import base64
 import codecs
+import contextlib
 import gzip
 import logging
 import os
+import queue
+import re
 import subprocess
 import tempfile
+import threading
 import time
 from enum import Enum
-from typing import List, Optional, Tuple, Union
+from typing import Callable, List, NamedTuple, Optional, Tuple, Union
 from urllib.parse import urlparse
 
 import requests
@@ -46,7 +50,23 @@ RETRIABLE_ERRORS = [
 ]
 AUDIT_POST_PATH = "/audit_info"
 AUDIT_UPDATE_PATH = "/update_audit_info"
+AUDIT_PLAN_PATH = "/plan_info"
+PLAN_POST_TIMEOUT_SECONDS = 5
+# Longest the final audit update is held up, in total, by plan posts that haven't finished.
+PLAN_JOIN_TIMEOUT_SECONDS = 2
 OUTPUT_COMPRESSION_THRESHOLD = 5 * 1024 * 1024
+# Longest a running command's new output can go unnoticed while the relay loop is idle.
+IDLE_WAIT_SECONDS = 0.05
+
+ANSI_STYLE = re.compile(rb"\x1b\[[0-9;]*m")
+# Terraform adds "N to import" before the counts and "Actions: N to invoke." after them;
+# OpenTofu adds "N to forget" after them.
+PLAN_SUMMARY = re.compile(
+    rb"Plan: (?:[0-9]+ to [a-z]+, )*"
+    rb"([0-9]{1,9}) to add, ([0-9]{1,9}) to change, ([0-9]{1,9}) to destroy"
+    rb"(?:, [0-9]+ to [a-z]+)*\."
+    rb"(?: Actions: [0-9]+ to invoke\.)?"
+)
 
 
 class Status(str, Enum):
@@ -55,6 +75,53 @@ class Status(str, Enum):
     SUCCESS = "SUCCESS"
     IN_PROGRESS = "IN PROGRESS"
     FAILED = "FAILED"
+
+
+class PlanCounts(NamedTuple):
+    """Resource counts from terraform's plan summary line"""
+
+    added: int
+    changed: int
+    destroyed: int
+
+
+class _PlanReporter:
+    """Posts plan counts to the audit APIs, in order, from a single background thread."""
+
+    def __init__(self, audit_api_urls: List[str], path: str, start_time: int):
+        self._audit_api_urls = audit_api_urls
+        self._path = path
+        self._start_time = start_time
+        self._plans: "queue.SimpleQueue[Optional[PlanCounts]]" = queue.SimpleQueue()
+        self._thread: Optional[threading.Thread] = None
+
+    def submit(self, counts: PlanCounts) -> None:
+        """Queue counts to be posted, without waiting for the post."""
+        self._plans.put(counts)
+        if self._thread is None:
+            thread = threading.Thread(target=self._run, name="terrawrap-plan-reporter", daemon=True)
+            try:
+                thread.start()
+            except RuntimeError as error:
+                logger.debug("Unable to start the plan reporter thread: %s", error)
+                return
+            self._thread = thread
+
+    def close(self) -> None:
+        """Wait up to PLAN_JOIN_TIMEOUT_SECONDS for queued counts to be posted."""
+        if self._thread is not None:
+            self._plans.put(None)
+            self._thread.join(timeout=PLAN_JOIN_TIMEOUT_SECONDS)
+
+    def _run(self) -> None:
+        while (counts := self._plans.get()) is not None:
+            for url in self._audit_api_urls:
+                # Plan counts are optional extra detail and not every audit API accepts them, so no
+                # failure may reach the user or keep the other URLs from being tried.
+                try:
+                    _post_plan_info(url, self._path, self._start_time, counts)
+                except Exception as error:  # pylint: disable=broad-except
+                    logger.debug("Unable to post plan counts to %s: %s", url, error)
 
 
 # pylint: disable=too-many-locals
@@ -94,7 +161,10 @@ def execute_command(
     # Get time - nanoseconds since epoch
     start_time = int(time.time())
 
+    plan_reporter: Optional[_PlanReporter] = None
+
     if audit_api_urls and kwargs["cwd"] and ("apply" in args or "destroy" in args):
+        plan_reporter = _PlanReporter(audit_api_urls, kwargs["cwd"], start_time)
         for url in audit_api_urls:
             try:
                 # Call _post_audit_info for working directory, setting status to 'in progress'
@@ -120,6 +190,7 @@ def execute_command(
             capture_stderr,
             print_command,
             *pargs,
+            on_plan=plan_reporter.submit if plan_reporter else None,
             **kwargs,
         )
 
@@ -141,7 +212,8 @@ def execute_command(
 
         time_passed = jitter.backoff()
 
-    if audit_api_urls and kwargs["cwd"] and ("apply" in args or "destroy" in args):
+    if plan_reporter:
+        plan_reporter.close()
         # Call _post_audit_info again, this time to update the 'in progress' entry with new status and output
         for url in audit_api_urls:
             try:
@@ -170,6 +242,7 @@ def _execute_command(
     capture_stderr: bool,
     print_command: bool,
     *pargs,
+    on_plan: Optional[Callable[[PlanCounts], None]] = None,
     **kwargs,
 ) -> Tuple[int, List[str]]:
     """
@@ -179,6 +252,8 @@ def _execute_command(
     :param capture_stderr: True if stderr should be captured. Defaults to True.
     :param print_command: True if the command should be printed before executing. Defaults to False.
     :param pargs: Any additional positional arguments to Popen.
+    :param on_plan: Called with the counts from the first plan summary line in the output. It runs on
+    the loop that relays the output, so it must not block. Defaults to None so output isn't searched.
     :param kwargs: Any additional keyword arguments to Popen.
     :return: A tuple of the exit code and output of the command.
     """
@@ -201,6 +276,7 @@ def _execute_command(
         # preserving the immediate, un-buffered flush that interactive
         # terraform prompts (which don't end in a newline) rely on.
         decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        line = bytearray()
         while True:
             process_done = process.poll() is not None
             raw_byte = stdout_read.read(1)
@@ -210,8 +286,23 @@ def _execute_command(
             if print_output and output:
                 print(output, end="", flush=True)
 
+            if on_plan is not None:
+                line += raw_byte
+                if raw_byte == b"\n" or is_eof:
+                    counts = _parse_plan_summary(line)
+                    line.clear()
+                    if counts is not None:
+                        on_plan(counts)
+                        on_plan = None
+
             if is_eof:
                 break
+
+            if raw_byte == b"":
+                # wait() checks for exit at short, growing intervals, so quick commands aren't held
+                # for the whole timeout as they would be by a sleep.
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    process.wait(timeout=IDLE_WAIT_SECONDS)
 
         exit_code = process.poll()
 
@@ -229,6 +320,39 @@ def _get_retriable_errors(out: List[str]) -> List[str]:
     return [line for line in out if any(error in line for error in RETRIABLE_ERRORS)]
 
 
+def _parse_plan_summary(line: Union[bytes, bytearray]) -> Optional[PlanCounts]:
+    """Return the counts if the whole line is a plan summary, ignoring colour codes."""
+    if b"Plan:" not in line:
+        return None
+    match = PLAN_SUMMARY.fullmatch(ANSI_STYLE.sub(b"", line).rstrip())
+    return PlanCounts(*map(int, match.groups())) if match else None
+
+
+def _audit_directory(path: str) -> str:
+    """Return the directory the audit API knows a path by: relative to its git root, with a leading slash."""
+    return path.replace(get_git_root(path), "")
+
+
+def _audit_auth(audit_api_url: str) -> BotoAWSRequestsAuth:
+    """Return the SigV4 signer for an audit API."""
+    return BotoAWSRequestsAuth(
+        aws_host=urlparse(audit_api_url).hostname,
+        aws_region="us-west-2",
+        aws_service="execute-api",
+    )
+
+
+def _post_plan_info(audit_api_url: str, path: str, start_time: int, counts: PlanCounts) -> None:
+    """Post a running apply's plan counts to one audit API, raising on any failure."""
+    response = requests.post(
+        url=audit_api_url + AUDIT_PLAN_PATH,
+        auth=_audit_auth(audit_api_url),
+        json={"directory": _audit_directory(path), "start_time": start_time, **counts._asdict()},
+        timeout=PLAN_POST_TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+
+
 def _post_audit_info(
     audit_api_url: str,
     path: str,
@@ -237,10 +361,8 @@ def _post_audit_info(
     stdout: Optional[List[str]] = None,
     update: bool = False,
 ):
-    root = get_git_root(path)
     sha = get_git_hash(path)
-
-    path = path.replace(root, "")
+    path = _audit_directory(path)
 
     status = (
         Status.IN_PROGRESS if exit_code is None else (Status.SUCCESS if exit_code == 0 else Status.FAILED)
@@ -250,11 +372,7 @@ def _post_audit_info(
 
     url = (audit_api_url + AUDIT_UPDATE_PATH) if update else (audit_api_url + AUDIT_POST_PATH)
 
-    auth = BotoAWSRequestsAuth(
-        aws_host=urlparse(audit_api_url).hostname,
-        aws_region="us-west-2",
-        aws_service="execute-api",
-    )
+    auth = _audit_auth(audit_api_url)
 
     stdout_str = "".join(stdout) if stdout else ""
 

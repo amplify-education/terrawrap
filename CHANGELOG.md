@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format follows [Keep a Changelog](http://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](http://semver.org/spec/v2.0.0.html).
 
+## \[0.12.5\] - 2026-12-22
+
+### Added
+
+- `apply` and `destroy` runs that report to an audit API now also send the plan's add, change and
+  destroy counts while the run is in progress, as soon as terraform prints its `Plan:` summary
+  (`POST /plan_info`, once per URL in `audit_api_url` for each attempt). The posts run on a
+  background thread with a 5s timeout and no retries, so they never delay terraform's output, and
+  the final audit update waits at most 2s for them. An audit API without that endpoint is
+  unaffected; failures are only logged at debug level.
+
+## \[0.12.4\] - 2026-12-22
+
+### Fixed
+
+- Relaying a command's output no longer uses a full CPU core while the command is running but
+  printing nothing. The relay loop now waits up to 50 ms for the command to exit before checking
+  for output again; it does not wait while there is output to read.
+
 ## \[0.12.3\] - 2026-11-19
 
 ### Changed
