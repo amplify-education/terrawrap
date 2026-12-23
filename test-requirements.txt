@@ -3,5 +3,5 @@
 # Testing tools
 pytest>=7.4.0,<8
 pytest-cov>=4.1.0,<5
-requests-mock>=1.8.0,<2
+requests-mock==1.12.1
 # Additional libraries
